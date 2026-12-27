@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A70 polling rate</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef0f3;--fg:#17131a;--red:#b4121f}
+@media(prefers-color-scheme:dark){:root{--bg:#1b1720;--fg:#eee9f1;--red:#ff5a62}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;padding:24px}
+main{max-width:560px;margin:auto}h1{font-size:2.2rem;margin:0 0 8px}
+button{font:600 1rem system-ui;padding:12px 16px;margin:0 6px 8px 0;border:2px solid var(--fg);background:none;color:var(--fg);cursor:pointer}
+button[aria-pressed=true]{background:var(--red);border-color:var(--red);color:var(--bg)}
+button:disabled{opacity:.4;cursor:default}
+#msg{min-height:3em}#pad{border:2px dashed var(--fg);padding:32px;text-align:center;touch-action:none}
+#hz{display:block;font-size:3rem;font-weight:700}
+</style></head><body><main>
+<h1>A70 polling rate</h1>
+<p>For the wired Bloody A70. Without saving, the change lasts until you unplug the mouse or restart.</p>
+<button id="connect">Connect mouse</button>
+<p id="msg" role="status">Plug in the mouse, then connect.</p>
+<p><label><input type="checkbox" id="save"> Save to the mouse’s memory (downloads a backup first). Don’t unplug or close the page while saving.</label></p>
+<div id="rates"></div>
+<p><label>Restore a backup file: <input type="file" id="restore" accept=".json"></label></p>
+<h2>Check the speed</h2>
+<div id="pad">Move the mouse quickly in circles inside this box<span id="hz">0 Hz</span></div>
+<p>This is what the browser receives, so it is only an estimate.</p>
+<p><small>Commands come from <a href="https://github.com/tirlarim/open-blood">OpenBlood</a> (PolyForm Noncommercial). Personal use only.</small></p>
+</main><script>
+const CODES={125:8,250:4,500:2,1000:1,2000:17};
+const $=id=>document.getElementById(id), say=t=>$('msg').textContent=t, wait=ms=>new Promise(r=>setTimeout(r,ms));
+let dev, factoryAt, ready=false, busy=false;
+
+const packet=(...b)=>{const p=new Uint8Array(63);p.set(b);return p}; // report ID 7 is sent separately
+const send=(...b)=>dev.sendFeatureReport(7,packet(...b));
+async function ask(...b){ // returns 64 bytes, byte 0 = report ID
+  await send(...b);
+  const v=await dev.receiveFeatureReport(7);
+  let r=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
+  if(r[0]!==7) r=Uint8Array.from([7,...r]);
+  if(r[1]!==b[0]) throw Error('The mouse sent an unexpected reply.');
+  return r;
+}
+async function status(){
+  let found=null;
+  const on=e=>{const d=new Uint8Array(e.data.buffer);
+    if(e.reportId===7&&d[0]===1&&!(d[1]&15)&&!d[3]&&!(d[11]&8)) found={preset:d[11]&7,rate:d[10],override:d[5]&128}};
+  dev.addEventListener('inputreport',on);
+  try{
+    await send(9,0,0,0,0,0,0,1); await wait(100);
+    if(!found){await send(6); await wait(500)}
+  } finally { dev.removeEventListener('inputreport',on); await send(9); }
+  if(!found) throw Error('Could not read the current setting. Let go of all mouse buttons and try again.');
+  return found;
+}
+const access=on=>ask(0x25,0,0,0x52,0x49,0x18,0x22,on?1:0);
+async function words(addr,count){
+  const out=[];
+  for(let i=0;i<count;i+=24){
+    const a=addr+i, r=await ask(2,0,a>>8,a&255,0x60);
+    if(r[3]!==(a>>8)||r[4]!==(a&255)) throw Error('Memory read did not match.');
+    for(let j=0;j<24&&i+j<count;j++) out.push(r[8+2*j]|r[9+2*j]<<8);
+  }
+  return out;
+}
+async function readTables(){
+  let sig,factory,custom;
+  try{
+    await access(true);
+    sig=await words(0x100,1); factory=await words(factoryAt,128); custom=await words(0x2400,128);
+  } finally { await access(false); }
+  if(sig[0]!==0xa4a4||factory[0]!==0xa4a4||factory[1]!==0xa4a4) throw Error('Unfamiliar memory layout. Nothing was changed.');
+  return {factory,custom};
+}
+function sums(w){
+  let sum=0,weighted=0;
+  for(let i=4;i<128;i++){sum=(sum+w[i])&65535;weighted=(weighted+i*w[i])&65535}
+  return [sum,weighted];
+}
+const valid=w=>{const [a,b]=sums(w);return w[1]===0xffff&&w[2]===a&&w[3]===b};
+function activeTable({factory,custom}){
+  if((custom[0]&255)!==0xa4) return factory;
+  if(!valid(custom)) throw Error('The saved profile failed its check. Nothing was changed.');
+  return custom;
+}
+const CPI=[0,4,6,9,11,14,16,18,21,23,25,27,29,32,34,36,39,41,43,46,48,50,52,55,57,59,62,64,66,69,72,74,77,78,81,84,85,88,91,93,95,98,100,102,105,107,109,112,114,116,119,121,123,126,128,130,133,135,137,140,142,145];
+function fromFactory(f){ // build a custom profile with the factory CPI presets
+  const w=Array(128).fill(0), count=f[4]+1;
+  if(count>8||f[5]>=count||w[120]) throw Error('Unexpected factory profile. Nothing was changed.');
+  w[0]=0xa4a4; w[1]=0xffff; w[4]=f[4]; w[5]=f[5];
+  for(let i=0;i<count;i++){
+    const [sx,sy,code]=f.slice(6+3*i,9+3*i), k=CPI.indexOf(code);
+    if(k<0||sx<64||sy<64||(Math.max(sx,sy)>64&&code!==145)) throw Error('Unrecognized factory CPI value. Nothing was changed.');
+    const x=Math.round((k+1)*sx/64)*100, y=Math.round((k+1)*sy/64)*100, base=Math.min(Math.max(x,y),6200);
+    w.splice(6+3*i,3,...(x===y&&x<=6200?[64,64,Math.floor((x+22)/44)-1]:[Math.round(x*64/base),Math.round(y*64/base),CPI[base/100-1]]));
+  }
+  w[30]=f[30]; w[31]=f[31]&255;
+  w.splice(36,17,7,0x40,0x140,0x240,0x440,0x540,0x640,0x740,0x840,0x940,0xa40,0xc40,0xd40,0xe40,0xf40,0x1040,0x1140);
+  return w;
+}
+function download(words){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({mouse:'a70-cpi-profile',words})],{type:'application/json'}));
+  a.download='a70-backup-'+Date.now()+'.json'; a.click();
+}
+async function writeProfile(before,after){
+  const at=await ask(5), word=i=>at[12+2*i]|at[13+2*i]<<8;
+  if(word(0)!==0x2400||word(3)!==factoryAt) throw Error('The mouse reports different memory addresses. Nothing was written.');
+  const head=await ask(0x2f,0,0x24,0);
+  for(let i=0;i<4;i++) if((head[8+2*i]|head[9+2*i]<<8)!==before[i]) throw Error('The profile changed while reading. Nothing was written.');
+  const bytes=after.flatMap(v=>[v&255,v>>8]);
+  const mode=async on=>{const r=await ask(0x20,0,0,0,0,0,on);if(r[7]!==on) throw Error('Write mode was not confirmed. Unplug the mouse and plug it back in.')};
+  try{
+    await mode(1); await wait(30);
+    for(let n=0;n<8;n++){
+      const data=bytes.slice(32*n,32*n+32);
+      if(n===0){data[0]=255;data[1]=255} // marker goes last
+      await send(0x2f,0x79,0x24,16*n,0x80,0,0,...data); await wait(30);
+    }
+    await send(0x2f,1,0x24,0,0,0,0,after[0]&255,after[0]>>8); await wait(30);
+  } finally { await mode(0); }
+  const check=(await readTables()).custom;
+  if(check.some((v,i)=>v!==after[i])) throw Error('The saved data does not match. Restore your backup file now.');
+}
+function show(code){
+  for(const b of $('rates').children) b.setAttribute('aria-pressed',CODES[b.dataset.hz]===code);
+}
+async function run(job){
+  if(busy) return; busy=true;
+  document.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{await job()}catch(e){say(/permissions policy/i.test(e.message)?'Mouse access is blocked where this page is open. Download the file and open it from the Files app, or host it on an https site.':e.message)}
+  busy=false; document.querySelectorAll('button').forEach(b=>b.disabled=false);
+}
+async function setRate(hz){
+  say('Reading the mouse. Keep its buttons released.');
+  const save=$('save').checked;
+  if(save&&factoryAt===0x182a) throw Error('Saving is only supported on firmware 13. Untick the box to change the rate temporarily.');
+  const tables=await readTables(), s=await status();
+  let t=activeTable(tables);
+  if(s.override) throw Error('A temporary CPI mode is active. Turn it off and try again.');
+  const count=t[4]+1, i=s.preset;
+  if(count>8||i>=count) throw Error('Unexpected CPI preset. Nothing was changed.');
+  let [x,y,code]=t.slice(6+3*i,9+3*i);
+  if(code>255) throw Error('Unexpected CPI value. Nothing was changed.');
+  if(save){
+    const {factory,custom}=tables;
+    const next=(custom[0]===0xa4a4&&valid(custom)?custom:fromFactory(factory)).slice();
+    if(custom[120]===0x5743&&!valid(custom)) throw Error('Your wheel colors would be lost. Nothing was written.');
+    next[30]=CODES[hz]; [next[2],next[3]]=sums(next);
+    download(custom); say('Saving. Do not unplug the mouse or close this page.'); await wait(500);
+    await writeProfile(custom,next); t=next;
+  }
+  // apply now, using the same preset values
+  const c=t[4]+1;
+  if(c>8||i>=c) throw Error('The current CPI preset is not in the saved profile. Unplug and replug the mouse.');
+  [x,y,code]=t.slice(6+3*i,9+3*i);
+  await send(0x0d,0,0,0,0,0,0,c-1,i,x&255,y&255,code,CODES[hz],x>>8,y>>8);
+  const now=await status(); show(now.rate);
+  say(now.rate===CODES[hz]?`The mouse now reports ${hz} Hz${save?', and it is saved. Unplug it, plug it back in and reconnect to confirm':''}.`:save?'Saved. Unplug the mouse and plug it back in to apply it.':'The mouse did not accept the change.');
+}
+$('connect').onclick=()=>run(async()=>{
+  if(!navigator.hid) throw Error('This browser cannot use WebHID here. Open the page in Chrome.');
+  const list=await navigator.hid.requestDevice({filters:[{vendorId:0x09da,usagePage:0xff32}]});
+  dev=list.find(d=>d.collections.some(c=>c.usagePage===0xff32));
+  ready=false; show();
+  if(!dev) throw Error('No mouse selected.');
+  if(!dev.opened) await dev.open();
+  const info=await ask(0x1f), conf=await ask(2);
+  const usage=info[10]|info[11]<<8, fw=info[12], family=conf[20]|conf[21]<<8;
+  const known={'1260/19':0x1966,'1261/19':0x1966,'1262/19':0x1952,'1263/19':0x1952,'1260/15':0x182a,'1261/15':0x182a};
+  factoryAt=known[usage+'/'+fw];
+  if(family!==0x04ec||!factoryAt) throw Error(`Unsupported mouse or firmware (family ${family.toString(16)}, mode ${usage.toString(16)}, firmware ${fw.toString(16)}). Nothing was changed.`);
+  ready=true;
+  show((await status()).rate);
+  say('Connected. The highlighted button is the current rate.');
+});
+$('restore').onchange=e=>run(async()=>{
+  const file=e.target.files[0]; e.target.value='';
+  if(!file) return;
+  if(!ready) throw Error('Connect the mouse first, then choose the file.');
+  const b=JSON.parse(await file.text());
+  if(b.mouse!=='a70-cpi-profile'||b.words?.length!==128||!b.words.every(v=>Number.isInteger(v)&&v>=0&&v<=65535)) throw Error('That is not a backup from this page.');
+  if(factoryAt===0x182a) throw Error('Restoring needs firmware 13.');
+  const {custom}=await readTables();
+  say('Restoring. Do not unplug the mouse.');
+  await writeProfile(custom,b.words);
+  say('Backup restored. Unplug the mouse and plug it back in.');
+});
+for(const hz in CODES){
+  const b=document.createElement('button'); b.textContent=hz+' Hz'; b.dataset.hz=hz;
+  b.onclick=()=>run(()=>{if(!ready) throw Error('Connect the mouse first. Nothing was changed.'); return setRate(+hz)});
+  $('rates').append(b);
+}
+let times=[];
+$('pad').addEventListener('onpointerrawupdate' in window?'pointerrawupdate':'pointermove',e=>{
+  for(const c of (e.getCoalescedEvents?.().length?e.getCoalescedEvents():[e])) times.push(c.timeStamp);
+});
+setInterval(()=>{const now=performance.now();times=times.filter(t=>now-t<1000);$('hz').textContent=times.length+' Hz'},250);
+</script></body></html>
